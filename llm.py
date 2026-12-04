@@ -116,8 +116,13 @@ def _get_router_client() -> OpenAI:
     if _router_client is None:
         base_url = os.environ.get("OPENAI_COMPATIBLE_BASE_URL")
         key_name = "OPENAI_COMPATIBLE_API_KEY" if base_url else "OPENROUTER_API_KEY"
+        base_url = base_url or "https://openrouter.ai/api/v1"
+        headers = None
+        if base_url.rstrip("/") == "http://39.108.87.179:18080/token/v1":
+            headers = {"Host": "console.cfff.fudan.edu.cn"}
         _router_client = OpenAI(
-            base_url=base_url or "https://openrouter.ai/api/v1",
+            default_headers=headers,
+            base_url=base_url,
             api_key=os.environ[key_name],
             timeout=_ROUTER_REQUEST_TIMEOUT,
         )
