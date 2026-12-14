@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import string
 
@@ -62,6 +65,28 @@ def load_splits(split_dir=None, benchmark="searchqa"):
                     raise ValueError(f"Invalid reference answers in {split}/{row['id']}")
         splits[split] = rows
     return splits
+
+
+def sample_train_items(items, keep_ratio, seed):
+    """Select once from the verified split, retaining the original order for induction."""
+    if keep_ratio == 1.0:
+        return items, None
+
+    positions = list(range(len(items)))
+    random.Random(seed).shuffle(positions)
+    count = math.ceil(Decimal(str(keep_ratio)) * len(items))
+    kept = set(positions[:count])
+    selected = [item for i, item in enumerate(items) if i in kept]
+    ids = [item["id"] for item in items]
+    selected_ids = [item["id"] for item in selected]
+    return selected, {
+        "sampling_mode": "fixed_random", "train_keep_ratio": keep_ratio, "train_seed": seed,
+        "original_count": len(ids), "selected_count": count, "skipped_count": len(ids) - count,
+        "original_ids_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+        "selected_ids_sha256": hashlib.sha256("\n".join(selected_ids).encode()).hexdigest(),
+        "selected_ids": selected_ids,
+        "skipped_ids": [item_id for i, item_id in enumerate(ids) if i not in kept],
+    }
 
 
 def format_question(row):
@@ -144,7 +169,10 @@ def main():
                         help="Root of the BIRD read-only SQLite databases")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--skill-repo", help="Test an existing SkillGen output directory (skip training)")
-    parser.add_argument("--output", type=Path, help="New results directory (also contains training artifacts for the three new tasks)")
+    parser.add_argument("--output", type=Path, help="New results directory (includes training artifacts for sampled runs and non-SearchQA tasks)")
+    parser.add_argument("--train-keep-ratio", type=float, default=1.0,
+                        help="Fraction of train questions to answer before induction (default: all)")
+    parser.add_argument("--train-seed", type=int, default=42, help="Seed for train subsampling only")
     parser.add_argument("--dev-early-stop", action="store_true", help="Evaluate candidate dev in ranked batches")
     parser.add_argument("--dev-order", choices=("hard-first", "easy-first"), default="hard-first")
     parser.add_argument("--dev-batch-size", type=int, default=4)
@@ -152,6 +180,10 @@ def main():
                         help="Allow a certified pass to skip remaining candidate dev items")
     parser.add_argument("--check", action="store_true", help="Validate fixed data only, with no model calls")
     args = parser.parse_args()
+    if not 0 < args.train_keep_ratio <= 1:
+        parser.error("--train-keep-ratio must be in (0, 1]")
+    if args.skill_repo and args.train_keep_ratio != 1:
+        parser.error("--skill-repo skips training and cannot subsample train")
     if args.dev_batch_size < 1:
         parser.error("--dev-batch-size must be positive")
     if args.dev_early_accept and not args.dev_early_stop:
@@ -167,8 +199,11 @@ def main():
             db = database_path(Path(args.db_root), db_id)
             if not db.is_file():
                 parser.error(f"Missing BIRD database: {db}")
+    train_items, sampling = sample_train_items(splits["train"], args.train_keep_ratio, args.train_seed)
     if args.check:
         print(BENCHMARK_NAMES[name] + ":", {split: len(rows) for split, rows in splits.items()})
+        if sampling:
+            print("Selected train:", len(train_items), "ID SHA-256:", sampling["selected_ids_sha256"])
         return
     if args.output is None:
         parser.error("--output is required for training or testing")
@@ -187,11 +222,14 @@ def main():
     else:
         from benchmarks.searchqa_dev import DevEarlyStop
         dev = DevEarlyStop(args.dev_order, args.dev_batch_size, args.dev_early_accept) if args.dev_early_stop else None
+        if sampling:
+            write_json(args.output / "train_sampling.json", {"benchmark": name, **sampling})
         skill = run_pipeline(
-            instances(splits["train"], name, args.db_root), TaskType.BINARY,
+            instances(train_items, name, args.db_root), TaskType.BINARY,
             verification_instances=instances(splits["val"], name, args.db_root),
             config_path=args.config, dataset_id=name, task_name=BENCHMARK_NAMES[name],
-            output_root=args.output if name != "searchqa" else None,
+            # Isolate sampled runs, keeping the original SearchQA output layout by default.
+            output_root=args.output if sampling or name != "searchqa" else None,
             dev_early_stop=dev,
         )
 

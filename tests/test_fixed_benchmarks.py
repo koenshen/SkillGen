@@ -56,11 +56,35 @@ class BirdExecution(unittest.TestCase):
 
 
 class NativeFixedFlow(unittest.TestCase):
-    def test_three_tasks_train_verify_and_test_with_their_grader(self):
+    def test_train_sampling_is_reproducible_and_keeps_split_order(self):
+        for bench, splits in searchqa.FIXED_SPLITS.items():
+            items = [{"id": str(i)} for i in range(splits["train"][0])]
+            original, plan = searchqa.sample_train_items(items, 1.0, 43)
+            self.assertIs(original, items)
+            self.assertIsNone(plan)
+            half, plan = searchqa.sample_train_items(items, 0.5, 42)
+            self.assertEqual((half, plan), searchqa.sample_train_items(items, 0.5, 42))
+            self.assertNotEqual(half, searchqa.sample_train_items(items, 0.5, 43)[0])
+            indices = [int(row["id"]) for row in half]
+            self.assertEqual(indices, sorted(set(indices)))
+            self.assertEqual(len(indices), len(items) // 2, bench)
+            self.assertCountEqual(plan["selected_ids"] + plan["skipped_ids"], [r["id"] for r in items])
+
+    def test_reject_invalid_ratio_or_incompatible_eval_only(self):
+        for extra in (["--skill-repo", "frozen", "--train-keep-ratio", "0.5"],
+                      ["--train-keep-ratio", "0"], ["--train-keep-ratio", "nan"], ["--train-keep-ratio", "2"]):
+            with patch.object(sys, "argv", ["fixed", *extra]), patch.object(searchqa, "load_splits") as load:
+                with self.assertRaises(SystemExit):
+                    searchqa.main()
+                load.assert_not_called()
+
+    def test_fixed_train_verify_and_test_with_their_grader(self):
         # The pipeline, verifier, paired evaluator and scorer run normally.
         # Only model-dependent analysis/generation and chat replies are replaced.
-        for bench in ("triviaqa", "hotpotqa", "bird"):
-            with self.subTest(bench=bench), tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
+        cases = [(b, False) for b in ("triviaqa", "hotpotqa", "bird")]
+        cases += [(b, True) for b in searchqa.FIXED_SPLITS]
+        for bench, sampled in cases:
+            with self.subTest(bench=bench, sampled=sampled), tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
                 root = Path(tmp)
                 data = root / "data"
                 db_root = root / "db"
@@ -97,15 +121,17 @@ class NativeFixedFlow(unittest.TestCase):
                         content = "SELECT 'A;B';" if bench == "bird" else "<answer>the right answer</answer>"
                     return SimpleNamespace(content=content, tool_calls=None)
                 mocks.enter_context(patch("llm.chat_multi_turn", side_effect=chat))
-                mocks.enter_context(patch("pipeline.run_induction", return_value=SkillAnalysis(
-                    "analysis", bench, bench, "binary", "", 4, 4, 0)))
+                expected = ["train-2", "train-3"] if sampled else [f"train-{i}" for i in range(4)]
+                induction = mocks.enter_context(patch("pipeline.run_induction", return_value=SkillAnalysis(
+                    "analysis", bench, bench, "binary", "", len(expected), len(expected), 0)))
                 mocks.enter_context(patch("pipeline.generate_skill", return_value=CandidateSkill(
                     "skill", "analysis", "USE-THIS-SKILL", "")))
                 mocks.enter_context(patch("llm.chat_json", return_value={}))
                 out = root / "result"
                 config = Path(searchqa.__file__).resolve().parents[1] / "config.yaml"
+                extra = ["--train-keep-ratio", "0.5", "--train-seed", "43"] if sampled else []
                 mocks.enter_context(patch.object(sys, "argv", ["fixed", "--benchmark", bench, "--split-dir",
-                    str(data), "--db-root", str(db_root), "--config", str(config), "--output", str(out)]))
+                    str(data), "--db-root", str(db_root), "--config", str(config), "--output", str(out), *extra]))
                 searchqa.main()
                 summary = json.loads((out / "summary.json").read_text())
                 metric = "ex" if bench == "bird" else "em"
@@ -113,8 +139,22 @@ class NativeFixedFlow(unittest.TestCase):
                 self.assertEqual(summary["baseline"][metric], 0)
                 self.assertEqual(summary["final"][metric], 1)
                 self.assertEqual(summary["final"]["n"], 4)
-                self.assertEqual(len(set_inputs), 20)  # train, baseline dev, candidate dev, both tests
+                self.assertEqual(len(set_inputs), len(expected) + 16)  # train, two dev passes, two tests
+                self.assertEqual([x.instance_id for x in induction.call_args.args[2]], expected)
+                manifest = out / "train_sampling.json"
+                self.assertEqual(manifest.exists(), sampled)
+                if sampled:
+                    sampling = json.loads(manifest.read_text())
+                    self.assertEqual((sampling["train_seed"], sampling["selected_ids"]), (43, expected))
                 run, = (out / "artifacts/runs").iterdir()
+
+                def ids_in(path):
+                    return [json.loads(line)["instance_id"] for line in path.read_text().splitlines()]
+
+                self.assertEqual(ids_in(run / "baseline_trajectories.jsonl"), expected)
+                self.assertEqual(ids_in(run / "dev_baseline.jsonl"), [f"val-{i}" for i in range(4)])
+                self.assertEqual(ids_in(out / "baseline.jsonl"), [f"test-{i}" for i in range(4)])
+                self.assertEqual(ids_in(out / "skill.jsonl"), [f"test-{i}" for i in range(4)])
                 verification = json.loads(next(run.glob("verification/*/verification_summary.json")).read_text())
                 self.assertTrue(verification["result"]["passed"])
                 self.assertEqual(verification["result"]["net_gain"], 4)
