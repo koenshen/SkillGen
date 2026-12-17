@@ -1,6 +1,8 @@
 """BIRD execution accuracy on the fixed, read-only SQLite databases."""
 from __future__ import annotations
 
+import math
+import os
 import re
 import sqlite3
 import time
@@ -63,8 +65,21 @@ def _authorize(action, arg1, arg2, _db, _source):
     return sqlite3.SQLITE_OK
 
 
-def score_response(response: str, gold_sql: str, db_path: str | Path, timeout: float = 30.0) -> dict:
+def resolve_sql_timeout(timeout: float | None = None) -> float:
+    """An explicit budget takes precedence over the BIRD run setting."""
+    value = os.environ.get("BIRD_SQL_TIMEOUT", "30") if timeout is None else timeout
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("BIRD_SQL_TIMEOUT must be a positive finite number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("BIRD_SQL_TIMEOUT must be a positive finite number of seconds")
+    return seconds
+
+
+def score_response(response: str, gold_sql: str, db_path: str | Path, timeout: float | None = None) -> dict:
     """Compare sets of full result rows. Both statements share one time budget."""
+    timeout = resolve_sql_timeout(timeout)
     sql = extract_sql(response)
     result = {"ex": 0, "predicted_sql": sql, "exec_status": "error", "error_message": ""}
     if not sql:

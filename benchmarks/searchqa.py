@@ -14,7 +14,7 @@ import re
 import string
 
 from models import SkillStatus, TaskInstance, TaskType
-from benchmarks.bird import DEFAULT_DB_ROOT, database_path
+from benchmarks.bird import DEFAULT_DB_ROOT, database_path, resolve_sql_timeout
 
 # SHA-256 of newline-joined item IDs, in the order used in the fixed run.
 SPLIT_SPEC = {
@@ -193,6 +193,11 @@ def main():
     name = args.benchmark
     if args.dev_early_stop and name != "searchqa":
         parser.error("--dev-early-stop is currently implemented for SearchQA only")
+    if name == "bird":
+        try:
+            bird_timeout = resolve_sql_timeout()
+        except ValueError as exc:
+            parser.error(str(exc))
     splits = load_splits(args.split_dir, name)
     if name == "bird":
         for db_id in sorted({row["db_id"] for split in splits.values() for row in split}):
@@ -257,6 +262,8 @@ def main():
                "skill_deployed": deployed, "baseline": baseline_metrics, "final": final_metrics}
     if name != "searchqa":
         summary["benchmark"] = name
+    if name == "bird":
+        summary["bird_sql_timeout"] = bird_timeout
     write_json(args.output / "summary.json", summary)
     print(summary)
 

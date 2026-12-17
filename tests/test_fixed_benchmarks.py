@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,6 +15,18 @@ from models import CandidateSkill, SkillAnalysis
 
 
 class BirdExecution(unittest.TestCase):
+    def test_sql_timeout_setting(self):
+        with patch.dict(os.environ):
+            os.environ.pop("BIRD_SQL_TIMEOUT", None)
+            self.assertEqual(bird.resolve_sql_timeout(), 30)
+            os.environ["BIRD_SQL_TIMEOUT"] = "300"
+            self.assertEqual(bird.resolve_sql_timeout(), 300)
+            for invalid in ("", "bad", "nan", "inf", "0", "-2"):
+                os.environ["BIRD_SQL_TIMEOUT"] = invalid
+                with self.assertRaisesRegex(ValueError, "BIRD_SQL_TIMEOUT"):
+                    bird.resolve_sql_timeout()
+                self.assertEqual(bird.resolve_sql_timeout(0.25), 0.25)
+
     def test_schema_queries_and_connection_settings(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "fixture.sqlite"
@@ -109,6 +122,7 @@ class NativeFixedFlow(unittest.TestCase):
                     dest.write_text(json.dumps(base))
                     spec[split] = (len(ids), hashlib.sha256("\n".join(ids).encode()).hexdigest())
                 mocks.enter_context(patch.dict(searchqa.FIXED_SPLITS, {bench: spec}))
+                mocks.enter_context(patch.dict(os.environ, BIRD_SQL_TIMEOUT="300" if bench == "bird" else "invalid"))
                 set_inputs = []
                 def chat(messages, **kwargs):
                     user = messages[1]["content"]
@@ -132,8 +146,12 @@ class NativeFixedFlow(unittest.TestCase):
                 extra = ["--train-keep-ratio", "0.5", "--train-seed", "43"] if sampled else []
                 mocks.enter_context(patch.object(sys, "argv", ["fixed", "--benchmark", bench, "--split-dir",
                     str(data), "--db-root", str(db_root), "--config", str(config), "--output", str(out), *extra]))
+                with patch.object(sys, "argv", [*sys.argv, "--check"]):
+                    searchqa.main()
+                self.assertFalse(out.exists())
                 searchqa.main()
                 summary = json.loads((out / "summary.json").read_text())
+                self.assertEqual(summary.get("bird_sql_timeout"), 300 if bench == "bird" else None)
                 metric = "ex" if bench == "bird" else "em"
                 self.assertTrue(summary["skill_deployed"])
                 self.assertEqual(summary["baseline"][metric], 0)
