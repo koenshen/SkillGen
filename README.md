@@ -113,6 +113,12 @@ dev and test answer rollouts. For SiliconFlow clustering, set
 `EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1`, `EMBEDDING_API_KEY` and
 `EMBEDDING_MODEL=BAAI/bge-m3`. The full URL ending in `/embeddings` also works.
 
+For optional chat traces, set `LLM_TRACE_DIR` to a private directory for each run.
+SkillGen appends each chat reply and its actual request to `target.jsonl` (agent)
+or `optimizer.jsonl` (single-turn and JSON calls), including the stage, returned
+reasoning when available and raw usage. Traces can contain sensitive prompts and
+model output. Leave this variable unset to disable tracing.
+
 ### Original SearchQA run on the CPU server
 
 The first run (`20261124-r1`, code `805bcd7`) stopped during failure summarization when TokenHub returned HTTP 400 with `Requests rate limit exceeded`. Its launch command is in `git show 68d4d72:README.md`. The fresh run below uses the checked-in `config.yaml` and handles this response with the existing exponential backoff (six attempts total). It recomputes training trajectories, embeddings, skills and evaluations in a new working directory. From a Bash shell on `ssh cpu`, supply the two service keys in the environment. If needed, enter them with `read -rs -p 'TokenHub key: ' OPENAI_COMPATIBLE_API_KEY; echo; export OPENAI_COMPATIBLE_API_KEY` and the equivalent command for `EMBEDDING_API_KEY`. The dedicated tmux server inherits the exported credentials when it starts.

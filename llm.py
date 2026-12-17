@@ -10,7 +10,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
+
 from openai import OpenAI
+
+from trace_recorder import record_success
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +223,7 @@ def chat(prompt: str, *, system: str = "", model: str = "openai/gpt-5.4-mini",
     if tools:
         kwargs["tools"] = tools
     resp = _router_chat_create(**kwargs)
+    record_success("optimizer", _stage_var.get(), kwargs, resp)
     _record_usage(resp, model=model, call_type="chat")
     msg = resp.choices[0].message
     if msg.tool_calls:
@@ -297,11 +301,13 @@ def chat_json(prompt: str, *, system: str = "", model: str = "openai/gpt-5.4-min
 
     last_exc: Exception | None = None
     while True:
-        resp = _router_chat_create(
+        kwargs = dict(
             model=model, messages=msgs,
             temperature=temperature, max_tokens=current_max,
             response_format={"type": "json_object"},
         )
+        resp = _router_chat_create(**kwargs)
+        record_success("optimizer", _stage_var.get(), kwargs, resp)
         _record_usage(resp, model=model, call_type="chat_json")
         raw = resp.choices[0].message.content or ""
         finish_reason = resp.choices[0].finish_reason
@@ -333,6 +339,7 @@ def chat_multi_turn(messages: list[dict], *, model: str = "openai/gpt-5.4-mini",
     last_resp = None
     for attempt in range(3):
         resp = _router_chat_create(**kwargs)
+        record_success("target", _stage_var.get(), kwargs, resp)
         last_resp = resp
         _record_usage(resp, model=model, call_type="chat_multi_turn")
         choices = getattr(resp, "choices", None)
