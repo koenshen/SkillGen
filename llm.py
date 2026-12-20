@@ -172,6 +172,14 @@ def _completion_budget(role: str, requested: int | None) -> int:
     return min(requested, cap) if cap is not None else requested
 
 
+def is_content_moderation_error(exc: Exception) -> bool:
+    """Match explicit gateway refusals only, never an arbitrary bad request."""
+    return getattr(exc, "status_code", None) == 400 and (
+        "输入或生成内容可能包含不安全或敏感内容" in str(exc)
+        or getattr(exc, "code", None) in ("content_filter", "content_policy_violation")
+    )
+
+
 def _router_chat_create(**kwargs):
     """Chat completion with exponential-backoff retries for transient errors."""
     last_exc = None
@@ -194,6 +202,7 @@ def _router_chat_create(**kwargs):
                 or "rate-limited" in msg.lower()
                 or "rate limited" in msg.lower()
                 or (getattr(exc, "status_code", None) == 400 and "rate limit exceeded" in msg.lower())
+                or is_content_moderation_error(exc)
                 or "timeout" in msg.lower()
                 or "timed out" in msg.lower()
                 or "temporarily unavailable" in msg.lower()

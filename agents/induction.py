@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import uuid
 from dataclasses import asdict
@@ -12,6 +13,7 @@ import numpy as np
 
 from artifacts import write_json
 from clustering import (
+    RejectedSummary,
     cluster_trajectories,
     nearest_success_for_failures,
     render_trace,
@@ -259,6 +261,26 @@ def _to_ground_truths(instances: list[TaskInstance]) -> dict[str, str]:
     return {inst.instance_id: str(inst.ground_truth or "") for inst in instances}
 
 
+def _keep_summaries(
+    trajectories: list[Trajectory], summaries: list[str | RejectedSummary],
+    kind: str, skipped: list[dict],
+) -> tuple[list[Trajectory], list[str]]:
+    """Keep the same trajectory order for embedding, clustering and pairing."""
+    kept, texts = [], []
+    for traj, summary in zip(trajectories, summaries, strict=True):
+        if isinstance(summary, RejectedSummary):
+            skipped.append({"kind": kind, "instance_id": traj.instance_id,
+                            "trajectory_id": traj.trajectory_id})
+            logging.getLogger(__name__).warning(
+                "Content moderation retries exhausted. Skipping %s summary "
+                "instance_id=%s trajectory_id=%s", kind, traj.instance_id, traj.trajectory_id,
+            )
+        else:
+            kept.append(traj)
+            texts.append(summary)
+    return kept, texts
+
+
 def run_induction(
     failure_trajs: list[Trajectory],
     success_trajs: list[Trajectory],
@@ -304,6 +326,12 @@ def run_induction(
         max_workers=max_workers,
         progress_desc="Summarizing failures",
     ) if failure_trajs else []
+    skipped = []
+    failure_trajs, failure_summaries = _keep_summaries(
+        failure_trajs, failure_summaries, "failure", skipped,
+    )
+    if skipped and not failure_trajs:
+        raise RuntimeError("Content moderation rejected all failure summaries")
 
     success_summaries = summarise_trajectories(
         success_trajs, task_inputs,
@@ -312,6 +340,9 @@ def run_induction(
         progress_desc="Summarizing successes",
         ground_truths=ground_truths,
     ) if success_trajs else []
+    success_trajs, success_summaries = _keep_summaries(
+        success_trajs, success_summaries, "success", skipped,
+    )
 
     # 3. Cluster failures and successes
     failure_clusters, failure_embeds = cluster_trajectories(
@@ -373,6 +404,10 @@ def run_induction(
             "clustering_method": clustering_method,
         },
     )
+
+    if skipped:
+        analysis.metadata["moderation_skips"] = skipped
+        analysis.metadata["moderation_skip_count"] = len(skipped)
 
     if artifact_dir is not None:
         save_analysis(analysis, artifact_dir)

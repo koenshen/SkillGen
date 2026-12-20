@@ -62,9 +62,22 @@ def _task_context_for_summary(traj: Trajectory, task_input: str) -> str:
 
 # Per-trajectory summaries
 
-def _summarise_failure(traj: Trajectory, task_input: str, model: str) -> str:
+class RejectedSummary:
+    """A moderation refusal after retries, distinct from an empty model response."""
+
+
+def _summary_chat(prompt: str, *, model: str) -> str | RejectedSummary:
+    try:
+        return llm.chat(prompt, model=model)
+    except Exception as exc:
+        if not llm.is_content_moderation_error(exc):
+            raise
+        return RejectedSummary()
+
+
+def _summarise_failure(traj: Trajectory, task_input: str, model: str) -> str | RejectedSummary:
     trace_text = render_trace(traj)
-    return llm.chat(
+    return _summary_chat(
         SUMMARISE_FAILURE_PROMPT.format(
             input=_task_context_for_summary(traj, task_input),
             trace=trace_text,
@@ -79,9 +92,9 @@ def _summarise_success(
     task_input: str,
     ground_truth: str,
     model: str,
-) -> str:
+) -> str | RejectedSummary:
     trace_text = render_trace(traj)
-    return llm.chat(
+    return _summary_chat(
         SUMMARISE_SUCCESS_PROMPT.format(
             input=_task_context_for_summary(traj, task_input),
             trace=trace_text,
@@ -100,7 +113,7 @@ def summarise_trajectories(
     max_workers: int = 16,
     progress_desc: str | None = None,
     ground_truths: dict[str, str] | None = None,
-) -> list[str]:
+) -> list[str | RejectedSummary]:
     """Summarise failure or success trajectories concurrently.
 
     `kind` must be "failure" or "success". For successes, `ground_truths` can
