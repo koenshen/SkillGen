@@ -116,11 +116,14 @@ def _synthesize_success_pattern(cluster: TrajectoryCluster, model: str) -> str:
         system=SUCCESS_PATTERN_SYSTEM,
         model=model,
     )
+    checks = result.get("robustness_checks", "")
+    if isinstance(checks, list):
+        checks = "; ".join(checks)
     lines = [
         f"Technique: {result.get('technique_name', '').strip()}",
         f"Procedure: {result.get('procedure', '').strip()}",
         "Observable signals: " + "; ".join(result.get("observable_signals") or []),
-        f"Robustness checks: {result.get('robustness_checks', '').strip()}",
+        f"Robustness checks: {checks.strip()}",
     ]
     return "\n".join(line for line in lines if line.split(":", 1)[1].strip())
 
