@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 _stage_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     "skillgen_stage", default="unknown"
 )
+# Only resumed refinement shares a two-request budget across retries and
+# chat_json's optional retry after a truncated answer.
+REFINE_TIMEOUT = 1200
+REFINE_ATTEMPTS = 2
+_refine_left = contextvars.ContextVar("skillgen_refine_left", default=None)
+
 _token_stats_lock = threading.Lock()
 # {(model, stage, call_type): {"calls": int, "prompt": int,
 #                              "completion": int, "total": int}}
@@ -30,7 +36,7 @@ _token_stats: dict[tuple[str, str, str], dict[str, int]] = {}
 
 
 @contextmanager
-def stage_scope(name: str):
+def stage_scope(name: str, *, limit_refinement: bool = False):
     """Context manager that tags all LLM / embedding calls made inside it with
     the given stage name. Nesting is supported; inner scopes override.
 
@@ -38,9 +44,12 @@ def stage_scope(name: str):
     the parent context at submit time.
     """
     token = _stage_var.set(name)
+    limited = limit_refinement and name.startswith("refinement_r")
+    limit = _refine_left.set(REFINE_ATTEMPTS if limited else None)
     try:
         yield
     finally:
+        _refine_left.reset(limit)
         _stage_var.reset(token)
 
 
@@ -82,6 +91,17 @@ def get_token_stats() -> list[dict]:
             }
             for (model, stage, call_type), v in sorted(_token_stats.items())
         ]
+
+
+def restore_token_stats(rows: list[dict]) -> None:
+    """Initialize the empty ledger with validated historical chat usage."""
+    with _token_stats_lock:
+        if _token_stats:
+            raise RuntimeError("Refusing to count historical usage twice")
+        for row in rows:
+            key = (row["model"], row["stage"], row["call_type"])
+            _token_stats[key] = dict(calls=row["calls"], prompt=row["prompt_tokens"],
+                                     completion=row["completion_tokens"], total=row["total_tokens"])
 
 
 def reset_token_stats() -> None:
@@ -183,9 +203,17 @@ def is_content_moderation_error(exc: Exception) -> bool:
 def _router_chat_create(**kwargs):
     """Chat completion with exponential-backoff retries for transient errors."""
     last_exc = None
-    for attempt in range(1, _ROUTER_MAX_RETRIES + 1):
+    remaining = _refine_left.get()
+    if remaining == 0:
+        raise RuntimeError("Refinement request budget exhausted")
+    attempts = _ROUTER_MAX_RETRIES if remaining is None else remaining
+    for attempt in range(1, attempts + 1):
         try:
-            return _get_router_client().chat.completions.create(**kwargs)
+            client = _get_router_client()
+            if remaining is not None:
+                _refine_left.set(attempts - attempt)
+                client = client.with_options(timeout=REFINE_TIMEOUT, max_retries=0)
+            return client.chat.completions.create(**kwargs)
         except Exception as exc:
             last_exc = exc
             msg = str(exc)
@@ -211,7 +239,7 @@ def _router_chat_create(**kwargs):
                 or "ReadTimeout" in cls_name
                 or "ConnectTimeout" in cls_name
             )
-            if not is_retryable or attempt == _ROUTER_MAX_RETRIES:
+            if not is_retryable or attempt == attempts:
                 raise
             time.sleep(_ROUTER_RETRY_BASE_DELAY * (2 ** (attempt - 1)))
     raise last_exc
@@ -326,7 +354,7 @@ def chat_json(prompt: str, *, system: str = "", model: str = "openai/gpt-5.4-min
         except json.JSONDecodeError as exc:
             last_exc = exc
             # If the model was cut off mid-response, retry with more tokens
-            if finish_reason == "length" and current_max < retry_cap:
+            if finish_reason == "length" and current_max < retry_cap and _refine_left.get() != 0:
                 current_max = min(current_max * 2, retry_cap)
                 continue
             # Otherwise try to repair the JSON in-place

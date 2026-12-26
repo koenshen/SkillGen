@@ -6,6 +6,7 @@ import logging
 import os
 import random
 import yaml
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,7 @@ from agents.generation import (
 )
 from agents.verification import run_verification
 from skill_store import finalize_skill, save_skill
+from round_resume import RoundOne
 import llm
 
 try:
@@ -121,12 +123,18 @@ def run_pipeline(
     dataset_metadata: dict | None = None,
     generate_scripts: bool | None = None,
     resume_dir: str | None = None,
+    round_one: RoundOne | None = None,
     verification_instances: list[TaskInstance] | None = None,
     dev_early_stop: DevEarlyStop | None = None,
     output_root: Path | None = None,
 ):
     """End-to-end single-skill discovery pipeline."""
 
+    if round_one is not None and (
+        resume_dir is not None or output_root is None or verification_instances is None
+        or dataset_id != "bird" or output_root.resolve().is_relative_to(round_one.source)
+    ):
+        raise ValueError("Round-2 resume needs a new BIRD output and fixed dev split")
     if dev_early_stop is not None and (dataset_id != "searchqa" or verification_instances is None):
         raise ValueError("Candidate dev early stopping requires the fixed SearchQA dev split")
     if verification_instances is not None:
@@ -241,7 +249,17 @@ def run_pipeline(
     llm.reset_token_stats()
 
     # Stage 1: baseline trajectories
-    if _resuming:
+    if round_one is not None:
+        trajs = round_one.trajectories
+        llm.restore_token_stats(round_one.usage)
+        write_json(run_dir / "resume.json", {
+            "source": str(round_one.source), "resume_round": 2,
+            "refine_timeout": llm.REFINE_TIMEOUT, "refine_attempts": llm.REFINE_ATTEMPTS,
+            "retained_chat_usage": round_one.usage,
+        })
+        log.info("Reusing round 1 from %s; refinement timeout=%ds, attempts=%d, SDK retries=0",
+                 round_one.source, llm.REFINE_TIMEOUT, llm.REFINE_ATTEMPTS)
+    elif _resuming:
         log.info("Stage 1/3 | Loading trajectories from checkpoint...")
         trajs = load_trajectories(run_dir)
     else:
@@ -264,7 +282,7 @@ def run_pipeline(
 
     failures = [t for t in trajs if not t.success]
     successes = [t for t in trajs if t.success]
-    if not _resuming:
+    if not _resuming and round_one is None:
         write_trajectories(run_dir / "baseline_failures.jsonl", failures)
         write_trajectories(run_dir / "baseline_successes.jsonl", successes)
     log.info("Baseline | %d trajectories | %d failures | %d successes",
@@ -279,7 +297,9 @@ def run_pipeline(
     # Stage 2: Induction
     analysis_dir = ensure_dir(run_dir / "analysis")
     analysis_path = analysis_dir / "skill_analysis.json"
-    if _resuming and analysis_path.exists():
+    if round_one is not None:
+        analysis = round_one.analysis
+    elif _resuming and analysis_path.exists():
         log.info("Stage 2/3 | Loading analysis from checkpoint...")
         analysis = load_analysis(analysis_dir)
     else:
@@ -319,12 +339,15 @@ def run_pipeline(
 
     # Stage 3: Generation / Refinement / Verification loop
     if verification_instances is not None:
-        with llm.stage_scope("dev_baseline"):
-            dev_trajs = collect_trajectories(
-                verification_instances, task_type, config=baseline_agent_cfg,
-                max_workers=pipe_cfg.get("max_workers", 16), progress_desc="Dev baseline",
-            )
-        write_trajectories(run_dir / "dev_baseline.jsonl", dev_trajs)
+        if round_one is not None:
+            dev_trajs = round_one.dev
+        else:
+            with llm.stage_scope("dev_baseline"):
+                dev_trajs = collect_trajectories(
+                    verification_instances, task_type, config=baseline_agent_cfg,
+                    max_workers=pipe_cfg.get("max_workers", 16), progress_desc="Dev baseline",
+                )
+            write_trajectories(run_dir / "dev_baseline.jsonl", dev_trajs)
         baseline_cache = {t.instance_id: t for t in dev_trajs}
         if dev_early_stop is not None:
             dev_early_stop.seed(verification_instances, baseline_cache)
@@ -368,13 +391,19 @@ def run_pipeline(
     best_net_gain = -(10 ** 9)
 
     max_rounds = int(pipe_cfg.get("max_refine_rounds", 3))
-    round_range = range(max_rounds)
+    if round_one is not None:
+        # refine_skill mutates its argument; keep the original best snapshot intact.
+        candidate = deepcopy(round_one.candidate)
+        best_candidate = round_one.candidate
+        feedback = best_feedback = round_one.feedback
+        best_net_gain = feedback.effectiveness.net_gain
+    round_range = range(1 if round_one is not None else 0, max_rounds)
     for round_idx in _progress_iter(round_range, desc="Refine rounds"):
         round_dir = ensure_dir(verification_dir / f"round_{round_idx + 1}")
         log.info("Round %d/%d | Generating candidate skill...", round_idx + 1, max_rounds)
 
         gen_stage = "generation" if (round_idx == 0 or candidate is None) else f"refinement_r{round_idx + 1}"
-        with llm.stage_scope(gen_stage):
+        with llm.stage_scope(gen_stage, limit_refinement=round_one is not None):
             if round_idx == 0 or candidate is None:
                 if generate_scripts:
                     # Resource-bundle path: SKILL.md + scripts/ + references/.
@@ -547,6 +576,8 @@ def run_pipeline(
             len(rows), stats_path,
         )
     except Exception:
+        if round_one is not None:
+            raise
         log.exception("Failed to dump token usage stats")
 
     log.info("Pipeline complete | skill_id=%s | stored at %s",

@@ -121,3 +121,44 @@ run_skillgen searchqa 1
 | `artifacts/runs/*/token_usage.json` | SearchQA 训练与验证用量 |
 | `test/artifacts/runs/*/token_usage.json` | TriviaQA 和 BIRD 训练与验证用量 |
 | `test/test_token_usage.json` | 仅含测试用量。统计训练 LLM 成本时另排除 `embed` 调用 |
+
+## 5. BIRD 从第二轮候选修订恢复（可选）
+
+仅在原任务已停止、首轮完整验证未通过且已保存逐题分析和修订建议时使用。
+`--resume-from` 指向旧实验根目录（含 `test/` 和 `traces/`），配合
+`--resume-round 2`。仅支持全量训练和固定 Dev，不与 `--skill-repo`、子采样或
+Dev 早停混用。原有启动命令和 `main.py --resume` 不变。
+
+恢复时复用训练轨迹、归纳结果、初始 Dev 缓存、首轮候选及反馈。第一笔模型请求为
+`refinement_r2`。本分支的每轮候选修订单次 API 超时为 1200 秒，SDK 重试关闭，
+包括超时重试和 JSON 截断重发在内共最多尝试 2 次。其余调用沿用原客户端设置。
+超过限制则报错退出，不自动重跑第一轮。验证门槛、最多轮数和 Test 流程不变。
+
+以下示例在 SkillGen 根目录执行。沿用原实验的模型、网关、输出上限和并发。
+先设置 `SOURCE` 为原实验根目录，`DEST` 为独立的新实验根目录。
+
+```bash
+export OPENAI_COMPATIBLE_BASE_URL=https://api.siliconflow.cn/v1
+export OPENAI_COMPATIBLE_MODEL=zai-org/GLM-5.3-Flash
+export TARGET_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export OPTIMIZER_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export SKILLOPT_WORKERS=24 OPENROUTER_HTTP_TIMEOUT=600 BIRD_SQL_TIMEOUT=300
+export BIRD_DB_ROOT=/mnt/sdd3/xuancheng/code/github/bird-text-to-sql-260820/data_dev/dev_databases
+export LLM_TRACE_DIR="${DEST:?设置新的结果根目录}/traces"
+cmd=("$HOME/miniconda3/envs/rdagent/bin/python" -Bu -m benchmarks.searchqa
+     --benchmark bird --config config.yaml
+     --split-dir /mnt/sdd3/xuancheng/code/github/SkillOpt/data/bird_split
+     --resume-from "${SOURCE:?设置旧实验根目录}" --resume-round 2
+     --output "$DEST/test")
+"${cmd[@]}" --check
+```
+
+`--check` 只检查固定划分、数据库文件、配置、首轮产物和历史 Trace，不发请求。
+正式恢复时需预先导出 `OPENAI_COMPATIBLE_API_KEY`，在新会话中执行
+`"${cmd[@]}"`（去掉 `--check`）。旧目录只读，新 `test/` 必须不存在，Trace 目录须为空或不存在。
+
+新 `test/artifacts/runs/*/resume.json` 记录来源、修订参数和首轮用量。
+同目录 `token_usage.json` 已合并首轮及后续训练、验证的 LLM 用量，不要再加旧账本。
+仅计入有 usage 回执的调用，推理 token 不重复加算，沿用 BIRD 的不含 embedding 口径。
+旧 Trace 只读到首轮结束，排除旧的后续轮次及 Test。新 Trace 只含本次调用，
+Test 单列于 `test/test_token_usage.json`。备份时保留新旧两份目录。

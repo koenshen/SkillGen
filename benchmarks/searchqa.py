@@ -170,6 +170,8 @@ def main():
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--skill-repo", help="Test an existing SkillGen output directory (skip training)")
     parser.add_argument("--output", type=Path, help="New results directory (includes training artifacts for sampled runs and non-SearchQA tasks)")
+    parser.add_argument("--resume-from", type=Path, help="Read-only source experiment root (BIRD)")
+    parser.add_argument("--resume-round", type=int, choices=[2], help="Resume before round 2 refinement")
     parser.add_argument("--train-keep-ratio", type=float, default=1.0,
                         help="Fraction of train questions to answer before induction (default: all)")
     parser.add_argument("--train-seed", type=int, default=42, help="Seed for train subsampling only")
@@ -191,6 +193,18 @@ def main():
     if args.skill_repo and args.dev_early_stop:
         parser.error("--skill-repo skips training and has no candidate dev to evaluate")
     name = args.benchmark
+    if (args.resume_from is None) != (args.resume_round is None):
+        parser.error("--resume-from and --resume-round 2 must be specified together")
+    if args.resume_from is not None:
+        if name != "bird" or args.skill_repo or args.train_keep_ratio != 1 or args.dev_early_stop:
+            parser.error("Round-2 resume only supports full-training BIRD with fixed dev")
+        source = args.resume_from.resolve()
+        trace = os.environ.get("LLM_TRACE_DIR")
+        if args.output and args.output.resolve().is_relative_to(source):
+            parser.error("Resume output must be outside the source run")
+        if trace and (Path(trace).resolve().is_relative_to(source)
+                      or (Path(trace).exists() and any(Path(trace).iterdir()))):
+            parser.error("Use a fresh LLM_TRACE_DIR outside the source run")
     if args.dev_early_stop and name != "searchqa":
         parser.error("--dev-early-stop is currently implemented for SearchQA only")
     if name == "bird":
@@ -205,6 +219,13 @@ def main():
             if not db.is_file():
                 parser.error(f"Missing BIRD database: {db}")
     train_items, sampling = sample_train_items(splits["train"], args.train_keep_ratio, args.train_seed)
+    round_one = None
+    if args.resume_from is not None:
+        from pipeline import load_config
+        from round_resume import load_round_one
+        round_one = load_round_one(source, [x["id"] for x in train_items],
+                                   [x["id"] for x in splits["val"]], load_config(args.config))
+        print("Restored round 1; retained LLM tokens:", sum(r["total_tokens"] for r in round_one.usage))
     if args.check:
         print(BENCHMARK_NAMES[name] + ":", {split: len(rows) for split, rows in splits.items()})
         if sampling:
@@ -236,6 +257,7 @@ def main():
             # Isolate sampled runs, keeping the original SearchQA output layout by default.
             output_root=args.output if sampling or name != "searchqa" else None,
             dev_early_stop=dev,
+            round_one=round_one,
         )
 
     model_cfg = cfg["models"]
